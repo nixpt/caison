@@ -1,8 +1,10 @@
 package caison
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 func (c *cursor) parseValue() (any, *Error) {
@@ -232,7 +234,18 @@ func Parse(text string) (*Document, error) {
 			if j < 0 || (nl >= 0 && nl < j) {
 				return nil, c.errAt("Unclosed section", openAt)
 			}
-			name := strings.TrimSpace(c.s[c.i : c.i+j])
+			raw := c.s[c.i : c.i+j]
+			name := strings.TrimSpace(raw)
+			if name == "" {
+				return nil, c.errAt("Empty section name", openAt)
+			}
+			lead := len(raw) - len(strings.TrimLeftFunc(raw, unicode.IsSpace))
+			for k, r := range name {
+				if !isNameChar(r) {
+					return nil, c.errAt(fmt.Sprintf("Invalid character '%c' in section name "+
+						"(allowed: letters, digits, '_', '-', '.')", r), c.i+lead+k)
+				}
+			}
 			c.i += j + 1
 			if root.Has(name) {
 				return nil, c.errAt("Duplicate key "+strconv.Quote(name), openAt)
@@ -257,6 +270,15 @@ func Parse(text string) (*Document, error) {
 				pending = append(pending, ann) // attaches to the NEXT node (§4.3)
 			}
 			continue
+		}
+
+		switch c.peek() {
+		case '{': // issue #8: not a document
+			return nil, c.err("Top-level braced object: a CAISON document is `key: value` pairs, " +
+				"not `{ ... }` (write `a: 1`, not `{\"a\": 1}`)")
+		case '}', ']': // leftover input, never dropped
+			return nil, c.err(fmt.Sprintf("Unexpected '%c' at top level: expected `key: value` "+
+				"(a key must be followed by a colon)", c.peek()))
 		}
 
 		key, semantic, err := c.parseKey()

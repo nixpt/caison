@@ -65,22 +65,59 @@ def _parse_string(c: _Cursor) -> str:
             c.i += 1
             return "".join(out)
         if ch == "\\":
-            c.i += 1
-            if c.eof():
-                raise c.err("Unclosed string", start)
-            e = c.s[c.i]
-            out.append({"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f",
-                        '"': '"', "\\": "\\", "/": "/"}.get(e, e))
-            if e == "u":
-                hexs = c.s[c.i + 1:c.i + 5]
-                if len(hexs) < 4:
-                    raise c.err("Truncated \\u escape")
-                out[-1] = chr(int(hexs, 16))
-                c.i += 4
-            c.i += 1
+            out.append(_parse_escape(c, start))
         else:
             out.append(ch)
             c.i += 1
+
+
+_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f",
+            "n": "\n", "r": "\r", "t": "\t"}
+_HEX = set("0123456789abcdefABCDEF")
+_ALLOWED_ESCAPES = '\\" \\\\ \\/ \\b \\f \\n \\r \\t \\uXXXX'
+
+
+def _hex4(c: _Cursor, at: int) -> int:
+    """The four hex digits of the \\u escape whose backslash is at `at`."""
+    digits = c.s[at + 2:at + 6]
+    if len(digits) != 4 or not set(digits) <= _HEX:
+        raise c.err("Invalid \\u escape: expected 4 hex digits", at)
+    return int(digits, 16)
+
+
+def _parse_escape(c: _Cursor, start: int) -> str:
+    """One escape at the backslash under the cursor: exactly JSON's set
+    (SPEC §2.3), with UTF-16 surrogate pairs joined. Errors point at the
+    backslash."""
+    at = c.i
+    if at + 1 >= c.n:
+        raise c.err("Unclosed string", start)
+    e = c.s[at + 1]
+    if e in _ESCAPES:
+        c.i = at + 2
+        return _ESCAPES[e]
+    if e != "u":
+        raise c.err(f"Invalid escape '\\{e}' in string (allowed: {_ALLOWED_ESCAPES})", at)
+    hi = _hex4(c, at)
+    if 0xDC00 <= hi <= 0xDFFF:
+        raise c.err(f"Lone surrogate \\u{hi:04x} in string", at)
+    if not 0xD800 <= hi <= 0xDBFF:
+        c.i = at + 6
+        return chr(hi)
+    lo_at = at + 6
+    if c.s.startswith("\\u", lo_at):
+        digits = c.s[lo_at + 2:lo_at + 6]
+        if len(digits) == 4 and set(digits) <= _HEX:
+            lo = int(digits, 16)
+            if 0xDC00 <= lo <= 0xDFFF:
+                c.i = lo_at + 6
+                return chr(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+    raise c.err(f"Lone surrogate \\u{hi:04x} in string", at)
+
+
+def _is_name_char(ch: str) -> bool:
+    """SPEC §5 `name`: letters, digits, '_', '-', '.'."""
+    return ch.isalnum() or ch in "_-."
 
 
 def _parse_number(c: _Cursor) -> float:
@@ -319,7 +356,16 @@ def parse(text: str) -> Document:
             nl = c.s.find("\n", c.i)
             if j < 0 or (nl >= 0 and nl < j):
                 raise c.err("Unclosed section", open_at)
-            name = c.s[c.i:j].strip()
+            raw = c.s[c.i:j]
+            name = raw.strip()
+            if not name:
+                raise c.err("Empty section name", open_at)
+            lead = len(raw) - len(raw.lstrip())
+            for k, nc in enumerate(name):
+                if not _is_name_char(nc):
+                    raise c.err(f"Invalid character '{nc}' in section name "
+                                "(allowed: letters, digits, '_', '-', '.')",
+                                c.i + lead + k)
             c.i = j + 1
             section = {}
             if name in root:
@@ -334,6 +380,13 @@ def parse(text: str) -> Document:
             else:
                 pending.append(ann)              # attaches to the NEXT node (§4.3)
             continue
+
+        if ch == "{":                            # issue #8: not a document
+            raise c.err("Top-level braced object: a CAISON document is `key: value` pairs, "
+                        "not `{ ... }` (write `a: 1`, not `{\"a\": 1}`)")
+        if ch in "}]":                           # leftover input, never dropped
+            raise c.err(f"Unexpected '{ch}' at top level: expected `key: value` "
+                        "(a key must be followed by a colon)")
 
         key, semantic = _parse_key(c)
         target = section if section is not None else root
