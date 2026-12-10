@@ -1,0 +1,9 @@
+{
+  "quote": "say \"hi\"",
+  "backslash": "a\\b",
+  "slash": "a/b",
+  "controls": "\b\f\n\r\t",
+  "bmp": "caf\u00e9",
+  "upper_hex": "\u00c9",
+  "pair": "\ud83d\ude00"
+}

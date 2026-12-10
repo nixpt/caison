@@ -1,0 +1,3 @@
+# SPEC §5: a section name is letters, digits, '_', '-' and '.'.
+[server-1.eu_west]
+port: 8080

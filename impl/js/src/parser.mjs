@@ -61,24 +61,53 @@ function parseString(c) {
     const ch = c.s[c.i];
     if (ch === '"') { c.i++; return out; }
     if (ch === "\\") {
-      c.i++;
-      if (c.eof()) throw c.err("Unclosed string", start);
-      const e = c.s[c.i];
-      if (e === "u") {
-        const hex = c.s.slice(c.i + 1, c.i + 5);
-        if (hex.length < 4) throw c.err("Truncated \\u escape");
-        out += String.fromCharCode(parseInt(hex, 16));
-        c.i += 4;
-      } else {
-        out += ESCAPES[e] !== undefined ? ESCAPES[e] : e;
-      }
-      c.i++;
+      out += parseEscape(c, start);
     } else {
       out += ch;
       c.i++;
     }
   }
 }
+
+const ALLOWED_ESCAPES = '\\" \\\\ \\/ \\b \\f \\n \\r \\t \\uXXXX';
+const HEX4 = /^[0-9a-fA-F]{4}$/;
+const hex4At = (c, at) => {
+  const d = c.s.slice(at + 2, at + 6);
+  return HEX4.test(d) ? parseInt(d, 16) : -1;
+};
+const hexName = (u) => u.toString(16).padStart(4, "0");
+
+/**
+ * One escape at the backslash under the cursor: exactly JSON's set (SPEC §2.3),
+ * with UTF-16 surrogate pairs joined. Errors point at the backslash.
+ */
+function parseEscape(c, start) {
+  const at = c.i;
+  if (at + 1 >= c.n) throw c.err("Unclosed string", start);
+  const e = c.s[at + 1];
+  if (Object.prototype.hasOwnProperty.call(ESCAPES, e)) {
+    c.i = at + 2;
+    return ESCAPES[e];
+  }
+  if (e !== "u") throw c.err(`Invalid escape '\\${e}' in string (allowed: ${ALLOWED_ESCAPES})`, at);
+  const hi = hex4At(c, at);
+  if (hi < 0) throw c.err("Invalid \\u escape: expected 4 hex digits", at);
+  if (hi >= 0xdc00 && hi <= 0xdfff) throw c.err(`Lone surrogate \\u${hexName(hi)} in string`, at);
+  if (hi < 0xd800 || hi > 0xdbff) {
+    c.i = at + 6;
+    return String.fromCharCode(hi);
+  }
+  const loAt = at + 6;
+  const lo = c.s.startsWith("\\u", loAt) ? hex4At(c, loAt) : -1;
+  if (lo >= 0xdc00 && lo <= 0xdfff) {
+    c.i = loAt + 6;
+    return String.fromCharCode(hi, lo);
+  }
+  throw c.err(`Lone surrogate \\u${hexName(hi)} in string`, at);
+}
+
+/** SPEC §5 `name`: letters, digits, '_', '-', '.'. */
+const NAME_CHAR = /^[\p{L}\p{N}_.\-]$/u;
 
 function parseNumber(c) {
   const start = c.i;
@@ -288,7 +317,18 @@ export function parse(text) {
       const j = c.s.indexOf("]", c.i);
       const nl = c.s.indexOf("\n", c.i);
       if (j < 0 || (nl >= 0 && nl < j)) throw c.err("Unclosed section", openAt);
-      const name = c.s.slice(c.i, j).trim();
+      const raw = c.s.slice(c.i, j);
+      const name = raw.trim();
+      if (name === "") throw c.err("Empty section name", openAt);
+      const lead = raw.length - raw.trimStart().length;
+      for (let k = 0; k < name.length;) {
+        const nc = String.fromCodePoint(name.codePointAt(k));
+        if (!NAME_CHAR.test(nc)) {
+          throw c.err(`Invalid character '${nc}' in section name ` +
+                      "(allowed: letters, digits, '_', '-', '.')", c.i + lead + k);
+        }
+        k += nc.length;
+      }
       c.i = j + 1;
       if (root.has(name)) throw c.err(`Duplicate key ${JSON.stringify(name)}`, openAt);
       section = new Map();
@@ -306,6 +346,15 @@ export function parse(text) {
         pending.push(ann); // attaches to the NEXT node (§4.3)
       }
       continue;
+    }
+
+    if (ch === "{") { // issue #8: not a document
+      throw c.err("Top-level braced object: a CAISON document is `key: value` pairs, " +
+                  'not `{ ... }` (write `a: 1`, not `{"a": 1}`)');
+    }
+    if (ch === "}" || ch === "]") { // leftover input, never dropped
+      throw c.err(`Unexpected '${ch}' at top level: expected \`key: value\` ` +
+                  "(a key must be followed by a colon)");
     }
 
     const [key, semantic] = parseKey(c);
