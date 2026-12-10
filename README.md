@@ -62,6 +62,10 @@ An implementation is conforming iff it passes every vector in
 [`conformance/`](conformance/). The corpus is language-neutral — read
 `conformance/README.md` to run it from your language.
 
+Implementations in this repo: Rust (`src/`, the reference), Python, JavaScript
+and Go (`impl/`). [`impl/crush/`](impl/crush/) runs the corpus against Crush's
+`caison.parse` capability as a downstream check (values only, non-blocking).
+
 ## Provenance
 
 The Rust parser was extracted from `crush-ast`'s `crush-cson` crate (where it

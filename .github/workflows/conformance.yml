@@ -56,6 +56,31 @@ jobs:
       - run: go test ./...
         working-directory: impl/go
 
+  # Downstream, not a peer implementation: crush-ast exposes this parser to
+  # Crush programs as the `caison.parse` capability, at the caison version
+  # crush-ast pins. This job runs the corpus through that capability (values
+  # only: caison.parse drops confidence and annotations) on the same pinned,
+  # checksum-verified Crush release crush-ast's own CI uses.
+  #
+  # continue-on-error: crush 0.13.0 pins caison 0.1.0, which predates the
+  # fixes for #5, #8 and #11, so it fails vectors today. It stays non-blocking
+  # until crush-ast pins a caison release that includes #12 (and strips the
+  # `~` from semantic keys in caison.parse); then the flag comes off and the
+  # pin below moves with crush-ast's.
+  crush:
+    name: crush (downstream)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: nixpt/setup-crush@v1
+        with:
+          version: "0.13.0"
+          sha256: 8c51e7dcd8415146e48bf6a705e75b6f62e0c65093db9adc6b8d3cc56cf8f745
+      - run: >-
+          crush-run run --fs --process --max-steps unlimited --max-wall-ms unlimited
+          impl/crush/runner.crush
+
   cross-check:
     name: all implementations agree
     runs-on: ubuntu-latest
