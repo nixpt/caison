@@ -10,6 +10,10 @@
 // the value projection matches `.expected.json` with the SPEC §6 metadata
 // wrappers stripped. An invalid vector passes when the run fails inside
 // `caison.parse` and stderr contains the `.error` substring.
+//
+// The run passes when the set of failing vectors equals
+// impl/crush/expected-failures.txt exactly: an unlisted failure is a
+// regression, and a listed vector that now passes must come off the list.
 
 // Canonical text of a JSON-like value: keys sorted, every number a float.
 // With `strip`, SPEC §6 metadata wrappers are removed first, giving the plain
@@ -79,6 +83,26 @@ fn outcome(r) {
     return first_line(r["stderr"])
 }
 
+// Vector names from expected-failures.txt: one per line, `#` comments.
+fn read_expected_failures(path) {
+    let out = []
+    let lines = str.split(fs.read(path), "\n")
+    let i = 0
+    while i < len(lines) {
+        let line = lines[i]
+        i = i + 1
+        let hash = str.index_of(line, "#")
+        if hash >= 0 {
+            line = str.substring(line, 0, hash)
+        }
+        line = str.trim(line)
+        if line != "" {
+            out.push(line)
+        }
+    }
+    return out
+}
+
 fn first_line(s) {
     let lines = str.split(str.trim(s), "\n")
     return lines[0]
@@ -98,6 +122,8 @@ fn main() {
     let pass = 0
     let total = 0
     let failures = []
+    let failed = []
+    let expected = read_expected_failures("impl/crush/expected-failures.txt")
 
     let valid = fs.list(corpus + "/valid")
     let i = 0
@@ -113,6 +139,7 @@ fn main() {
         let r = run_one(crush_run, project, path)
         if r["exit_code"] != 0 {
             failures.push("valid/" + name + ": rejected: " + outcome(r))
+            failed.push("valid/" + name)
             continue
         }
         let want = canon(json.parse(fs.read(corpus + "/valid/" + stem + ".expected.json")), true)
@@ -121,6 +148,7 @@ fn main() {
             pass = pass + 1
         } else {
             failures.push("valid/" + name + ":\n     got  " + got + "\n    want  " + want)
+            failed.push("valid/" + name)
         }
     }
 
@@ -140,25 +168,46 @@ fn main() {
         let err = r["stderr"]
         if r["exit_code"] == 124 {
             failures.push("invalid/" + name + ": " + outcome(r))
+            failed.push("invalid/" + name)
         } else if r["exit_code"] == 0 {
             failures.push("invalid/" + name + ": parsed but MUST be rejected (" + needle + ")")
+            failed.push("invalid/" + name)
         } else if not str.contains(err, "caison.parse") {
             failures.push("invalid/" + name + ": run failed outside caison.parse: " + first_line(err))
+            failed.push("invalid/" + name)
         } else if not str.contains(err, needle) {
             failures.push("invalid/" + name + ": error " + json.stringify(first_line(err)) + " lacks " + json.stringify(needle))
+            failed.push("invalid/" + name)
         } else {
             pass = pass + 1
         }
     }
 
+    // The gate: the failing set must equal expected-failures.txt exactly.
+    let bad = 0
     i = 0
     while i < len(failures) {
-        print("  FAIL " + failures[i])
+        if collections.includes(expected, failed[i]) {
+            print("  XFAIL " + failures[i])
+        } else {
+            print("  FAIL (regression, not in expected-failures.txt) " + failures[i])
+            bad = bad + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < len(expected) {
+        if not collections.includes(failed, expected[i]) {
+            print("  FAIL " + expected[i] + " now passes: remove it from impl/crush/expected-failures.txt")
+            bad = bad + 1
+        }
         i = i + 1
     }
     print("")
-    io.print(pass, "/", total, " conformance vectors pass (crush caison.parse, value projection)")
-    if pass != total {
+    io.print(pass, "/", total, " conformance vectors pass (crush caison.parse, value projection); ", len(failures), " fail, ", len(expected), " expected to")
+    if bad != 0 {
+        io.print(bad, " unexpected result(s): the failing set differs from impl/crush/expected-failures.txt")
         sys.exit(1)
     }
+    print("failing set matches impl/crush/expected-failures.txt")
 }

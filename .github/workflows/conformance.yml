@@ -62,15 +62,17 @@ jobs:
   # only: caison.parse drops confidence and annotations) on the same pinned,
   # checksum-verified Crush release crush-ast's own CI uses.
   #
-  # continue-on-error: crush 0.13.0 pins caison 0.1.0, which predates the
-  # fixes for #5, #8 and #11, so it fails vectors today. It stays non-blocking
-  # until crush-ast pins a caison release that includes #12 (and strips the
-  # `~` from semantic keys in caison.parse); then the flag comes off and the
-  # pin below moves with crush-ast's.
+  # crush 0.13.0 pins caison 0.1.0, which predates the fixes for #5, #8 and
+  # #11, so some vectors fail today. They are listed, with reasons, in
+  # impl/crush/expected-failures.txt, and the job passes only while the failing
+  # set equals that list exactly: an unlisted failure is a regression, and a
+  # listed vector that passes must come off the list. The list shrinks when
+  # crush-ast bumps caison to 0.1.2 (on crates.io) and strips the `~` from
+  # semantic keys in crates/crush-caison/src/vm_cap.rs; the pin below then
+  # moves with crush-ast's.
   crush:
     name: crush (downstream)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: nixpt/setup-crush@v1

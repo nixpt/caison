@@ -24,3 +24,8 @@ annotations are dropped, and a synthesized value becomes the string
 `.expected.json` with the SPEC §6 wrappers (`$value`, `$confidence`,
 `$annotations`, `$synthesize`) stripped. An invalid vector passes when the run
 fails inside `caison.parse` and the message contains the `.error` substring.
+
+**Known failures.** `expected-failures.txt` lists the vectors the pinned Crush
+release fails, with the cause of each. The runner passes only while the failing
+set equals that list exactly. It fails on a regression (an unlisted failure)
+and on a listed vector that now passes, which must be removed from the list.
