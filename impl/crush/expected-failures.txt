@@ -1,0 +1,30 @@
+# Vectors crush 0.13.0's `caison.parse` is known to fail (runner.crush).
+# One `<valid|invalid>/<name>.caison` per line; `#` starts a comment.
+# runner.crush fails if any other vector fails, or if a listed one passes.
+# Shrinks when crush-ast bumps caison to 0.1.2 and fixes the `~` in vm_cap.rs.
+
+# crush-ast bug: vm_cap.rs keys the map with CaisonKey::to_string(), so a
+# semantic key keeps its `~` ("~billing or refund issues")
+valid/semantic_key.caison
+
+# caison #5 (fixed after 0.1.0): `[`, `]`, `@` or `}` at a key or value
+# position inside an object/array hangs the parser
+invalid/array_stray_close_brace.caison
+invalid/object_at_sign_at_key.caison
+invalid/object_close_bracket_at_key.caison
+invalid/object_open_bracket_at_key.caison
+invalid/object_section_header_in_object.caison
+invalid/object_torn_log.caison
+
+# caison #11 (fixed in 0.1.2): \u escapes kept as text, `café` -> `cafu00e9`
+valid/string_escapes.caison
+
+# caison #8 / #11 (fixed in 0.1.2): parsed, but must be rejected
+invalid/section_name_comma.caison
+invalid/string_bad_unicode_escape.caison
+invalid/string_lone_high_surrogate.caison
+invalid/string_lone_low_surrogate.caison
+invalid/string_unknown_escape.caison
+invalid/top_level_braced_object.caison
+invalid/top_level_stray_close_brace.caison
+invalid/top_level_stray_close_bracket.caison

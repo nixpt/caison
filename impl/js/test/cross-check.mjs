@@ -32,12 +32,17 @@ const have = (cmd, args) => {
 };
 const pyAvailable = have("python3", ["-c", "import sys"]);
 const goAvailable = have("go", ["version"]);
+// Crush is a downstream consumer (crush-ast's `caison.parse`), not a peer
+// implementation: it is compared only when `crush-run` is on PATH, and a
+// divergence is reported without failing the run unless
+// CAISON_CROSSCHECK_REQUIRE names crush.
+const crushAvailable = have("crush-run", ["--help"]);
 
 // Skipping a missing toolchain is right locally and WRONG in CI: a failed Go
 // install would make this pass while comparing nothing. CAISON_CROSSCHECK_REQUIRE
 // names the implementations that must be present, so CI fails loudly instead of
 // quietly narrowing its own coverage.
-const AVAILABLE = { python: pyAvailable, go: goAvailable };
+const AVAILABLE = { python: pyAvailable, go: goAvailable, crush: crushAvailable };
 const required = (process.env.CAISON_CROSSCHECK_REQUIRE || "")
   .split(",").map((s) => s.trim()).filter(Boolean);
 
@@ -60,6 +65,33 @@ const rustAvailable = have("cargo", ["--version"]);
 let ok = 0;
 let roundTripOk = 0;
 const failures = [];
+let crushOk = 0;
+const crushDrift = [];
+const crushRequired = required.includes("crush");
+
+/**
+ * SPEC §6 projection -> the plain values `caison.parse` gives a Crush program:
+ * metadata wrappers dropped, a synthesized value as "<< SYNTHESIZE: d >>".
+ */
+function valuesOnly(v) {
+  if (Array.isArray(v)) return v.map(valuesOnly);
+  if (v === null || typeof v !== "object") return v;
+  if ("$value" in v) return valuesOnly(v.$value);
+  if ("$synthesize" in v) return `<< SYNTHESIZE: ${v.$synthesize} >>`;
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, valuesOnly(x)]));
+}
+
+/** Crush's view of one vector: its value projection, or why there is none. */
+function crushProject(file) {
+  try {
+    const out = execFileSync("timeout", ["5", "crush-run", "run", "--fs", "impl/crush/project.crush", file],
+      { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    return canon(JSON.parse(out));
+  } catch (e) {
+    if (e.status === 124) return "(hung: killed after 5s)";
+    return `(rejected: ${String(e.stderr || e.message).trim().split("\n")[0]})`;
+  }
+}
 
 /** Ask the Rust reference to print a document back out (CSON-9). */
 function rustPrint(file) {
@@ -86,6 +118,13 @@ for (const f of readdirSync(join(CORPUS, "valid")).filter((f) => f.endsWith(".ca
     const out = execFileSync("go", ["run", "./cmd/project", join(CORPUS, "valid", f)],
       { cwd: join(ROOT, "impl", "go"), encoding: "utf8" });
     shapes.go = canon(JSON.parse(out));
+  }
+
+  if (crushAvailable) {
+    const want = canon(valuesOnly(expected));
+    const got = crushProject(join("conformance", "valid", f)); // fs.read takes paths relative to its root
+    if (got === want) crushOk++;
+    else crushDrift.push(`${f}\n      corpus(values) ${want}\n      crush          ${got}`);
   }
 
   const distinct = new Set(Object.values(shapes));
@@ -129,6 +168,14 @@ for (const f of readdirSync(join(CORPUS, "valid")).filter((f) => f.endsWith(".ca
 }
 
 for (const f of failures) console.log(`  FAIL ${f}`);
+if (crushAvailable) {
+  // Values only: caison.parse drops confidence and annotations, so Crush is
+  // compared against the corpus with the SPEC §6 wrappers stripped.
+  for (const d of crushDrift) console.log(`  ${crushRequired ? "FAIL" : "DRIFT"} crush (downstream) ${d}`);
+  console.log(`\n${crushOk} vectors: corpus values == crush caison.parse` +
+    (crushRequired ? "" : " (downstream, not required)"));
+  if (crushRequired) failures.push(...crushDrift);
+}
 const impls = ["corpus(rust)", "javascript",
   ...(pyAvailable ? ["python"] : []), ...(goAvailable ? ["go"] : [])].join(" == ");
 console.log(`\n${ok} vectors: ${impls}`);

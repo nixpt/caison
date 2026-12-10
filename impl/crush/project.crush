@@ -1,0 +1,16 @@
+// Parse one CAISON file with Crush's `caison.parse` host capability and print
+// the result as JSON.
+//
+//   crush-run run --fs project.crush <file.caison>
+//
+// `caison.parse` returns plain Crush values: metadata (confidence,
+// annotations) is dropped and a synthesized value becomes the string
+// "<< SYNTHESIZE: description >>". This is the value projection, not the
+// full SPEC §6 projection; runner.crush compares it against the corpus with
+// the §6 wrappers stripped. A parse error is a capability failure: the run
+// ends with a non-zero exit and the parser's message on stderr.
+fn main() {
+    let args = sys.args()
+    let doc = caison.parse(fs.read(args[0]))
+    print(json.stringify(doc))
+}

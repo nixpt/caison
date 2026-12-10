@@ -1,0 +1,213 @@
+// Run the CAISON conformance corpus against Crush's `caison.parse`.
+//
+//   crush-run run --fs --process --max-steps unlimited --max-wall-ms unlimited \
+//       impl/crush/runner.crush [crush-run] [conformance-dir]
+//
+// Run it from the repository root. A failing capability cannot be caught in
+// Crush, so each vector runs in its own `crush-run` process (project.crush).
+//
+// Crush sees values only (see project.crush), so a valid vector passes when
+// the value projection matches `.expected.json` with the SPEC §6 metadata
+// wrappers stripped. An invalid vector passes when the run fails inside
+// `caison.parse` and stderr contains the `.error` substring.
+//
+// The run passes when the set of failing vectors equals
+// impl/crush/expected-failures.txt exactly: an unlisted failure is a
+// regression, and a listed vector that now passes must come off the list.
+
+// Canonical text of a JSON-like value: keys sorted, every number a float.
+// With `strip`, SPEC §6 metadata wrappers are removed first, giving the plain
+// values `caison.parse` returns: `{"$value": v, ...}` is `v`, and
+// `{"$synthesize": d}` is the string "<< SYNTHESIZE: d >>".
+fn canon(v, strip) {
+    let t = conv.type_of(v)
+    if t == "int" or t == "float" {
+        return "#" + conv.to_str(conv.to_float(v))
+    }
+    if t == "array" {
+        let parts = []
+        let i = 0
+        while i < len(v) {
+            parts.push(canon(v[i], strip))
+            i = i + 1
+        }
+        return "[" + str.join(parts, ",") + "]"
+    }
+    if t == "map" {
+        let keys = sorted(collections.keys(v))
+        if strip and collections.includes(keys, "$value") {
+            return canon(v["$value"], strip)
+        }
+        if strip and collections.includes(keys, "$synthesize") {
+            return json.stringify("<< SYNTHESIZE: " + v["$synthesize"] + " >>")
+        }
+        let parts = []
+        let i = 0
+        while i < len(keys) {
+            let k = keys[i]
+            parts.push(json.stringify(k) + ":" + canon(v[k], strip))
+            i = i + 1
+        }
+        return "{" + str.join(parts, ",") + "}"
+    }
+    return json.stringify(v)
+}
+
+fn sorted(xs) {
+    let out = []
+    let i = 0
+    while i < len(xs) {
+        out.push(xs[i])
+        let j = len(out) - 1
+        while j > 0 and out[j] < out[j - 1] {
+            let tmp = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// One vector in its own process. `timeout` guards against a parser that
+// hangs inside the capability, where no Crush quota can stop it.
+fn run_one(crush_run, project, path) {
+    return process.exec("timeout", ["5", crush_run, "run", "--fs", project, path])
+}
+
+fn outcome(r) {
+    if r["exit_code"] == 124 {
+        return "hung (killed after 5s)"
+    }
+    return first_line(r["stderr"])
+}
+
+// Vector names from expected-failures.txt: one per line, `#` comments.
+fn read_expected_failures(path) {
+    let out = []
+    let lines = str.split(fs.read(path), "\n")
+    let i = 0
+    while i < len(lines) {
+        let line = lines[i]
+        i = i + 1
+        let hash = str.index_of(line, "#")
+        if hash >= 0 {
+            line = str.substring(line, 0, hash)
+        }
+        line = str.trim(line)
+        if line != "" {
+            out.push(line)
+        }
+    }
+    return out
+}
+
+fn first_line(s) {
+    let lines = str.split(str.trim(s), "\n")
+    return lines[0]
+}
+
+fn main() {
+    let args = sys.args()
+    let crush_run = "crush-run"
+    if len(args) > 0 {
+        crush_run = args[0]
+    }
+    let corpus = "conformance"
+    if len(args) > 1 {
+        corpus = args[1]
+    }
+    let project = "impl/crush/project.crush"
+    let pass = 0
+    let total = 0
+    let failures = []
+    let failed = []
+    let expected = read_expected_failures("impl/crush/expected-failures.txt")
+
+    let valid = fs.list(corpus + "/valid")
+    let i = 0
+    while i < len(valid) {
+        let name = valid[i]
+        i = i + 1
+        if not str.ends_with(name, ".caison") {
+            continue
+        }
+        total = total + 1
+        let stem = str.substring(name, 0, str.len(name) - 7)
+        let path = corpus + "/valid/" + name
+        let r = run_one(crush_run, project, path)
+        if r["exit_code"] != 0 {
+            failures.push("valid/" + name + ": rejected: " + outcome(r))
+            failed.push("valid/" + name)
+            continue
+        }
+        let want = canon(json.parse(fs.read(corpus + "/valid/" + stem + ".expected.json")), true)
+        let got = canon(json.parse(r["stdout"]), false)
+        if got == want {
+            pass = pass + 1
+        } else {
+            failures.push("valid/" + name + ":\n     got  " + got + "\n    want  " + want)
+            failed.push("valid/" + name)
+        }
+    }
+
+    let invalid = fs.list(corpus + "/invalid")
+    i = 0
+    while i < len(invalid) {
+        let name = invalid[i]
+        i = i + 1
+        if not str.ends_with(name, ".caison") {
+            continue
+        }
+        total = total + 1
+        let stem = str.substring(name, 0, str.len(name) - 7)
+        let path = corpus + "/invalid/" + name
+        let needle = str.trim(fs.read(corpus + "/invalid/" + stem + ".error"))
+        let r = run_one(crush_run, project, path)
+        let err = r["stderr"]
+        if r["exit_code"] == 124 {
+            failures.push("invalid/" + name + ": " + outcome(r))
+            failed.push("invalid/" + name)
+        } else if r["exit_code"] == 0 {
+            failures.push("invalid/" + name + ": parsed but MUST be rejected (" + needle + ")")
+            failed.push("invalid/" + name)
+        } else if not str.contains(err, "caison.parse") {
+            failures.push("invalid/" + name + ": run failed outside caison.parse: " + first_line(err))
+            failed.push("invalid/" + name)
+        } else if not str.contains(err, needle) {
+            failures.push("invalid/" + name + ": error " + json.stringify(first_line(err)) + " lacks " + json.stringify(needle))
+            failed.push("invalid/" + name)
+        } else {
+            pass = pass + 1
+        }
+    }
+
+    // The gate: the failing set must equal expected-failures.txt exactly.
+    let bad = 0
+    i = 0
+    while i < len(failures) {
+        if collections.includes(expected, failed[i]) {
+            print("  XFAIL " + failures[i])
+        } else {
+            print("  FAIL (regression, not in expected-failures.txt) " + failures[i])
+            bad = bad + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < len(expected) {
+        if not collections.includes(failed, expected[i]) {
+            print("  FAIL " + expected[i] + " now passes: remove it from impl/crush/expected-failures.txt")
+            bad = bad + 1
+        }
+        i = i + 1
+    }
+    print("")
+    io.print(pass, "/", total, " conformance vectors pass (crush caison.parse, value projection); ", len(failures), " fail, ", len(expected), " expected to")
+    if bad != 0 {
+        io.print(bad, " unexpected result(s): the failing set differs from impl/crush/expected-failures.txt")
+        sys.exit(1)
+    }
+    print("failing set matches impl/crush/expected-failures.txt")
+}
