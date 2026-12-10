@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: write
+  actions: write # to start publish.yml for the new tag (see the last step)
 
 jobs:
   bump:
@@ -39,3 +40,23 @@ jobs:
           BUMPVER_GIT_EMAIL: release@caison.local
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }} # so `gh release create` inside the script authenticates
         run: ./scripts/bump-version.sh
+      # A tag pushed with GITHUB_TOKEN does not start publish.yml's
+      # `push: tags` trigger (GitHub never starts workflows from such pushes),
+      # so v0.1.1 and v0.1.2 were tagged but never reached crates.io.
+      # workflow_dispatch is the documented exception, so start publish.yml
+      # here, on the tag. It still runs as publish.yml, which is what the
+      # crates.io Trusted Publishing config names. publish.yml skips a
+      # version that is already published, so a repeat is harmless.
+      - name: publish the new tag
+        if: hashFiles('Cargo.toml') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          git fetch --tags --force --quiet origin
+          if [ "$(git rev-parse -q --verify "refs/tags/v$ver^{commit}")" = "$(git rev-parse HEAD)" ]; then
+            gh workflow run publish.yml --ref "v$ver"
+            echo "started publish.yml for v$ver"
+          else
+            echo "no new tag at HEAD (v$ver); nothing to publish"
+          fi
