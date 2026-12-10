@@ -60,7 +60,13 @@ A key is one of:
 - **Semantic key** — `~` immediately followed by a double-quoted string.
   `~"billing or refund issues": handler` (see §4.1)
 
-A key must be followed by `:`.
+A key must be followed by `:`. A bare key may not begin with `{`, `}`, `[`,
+`]` or `@`; at those characters a parser must report an error rather than read a
+key (§7).
+
+A document is a sequence of `key: value` pairs, not a braced object: a top-level
+`{ "a": 1 }` is an error. (Whether a braced top-level JSON object should also be
+accepted is an open question; until it is settled, parsers reject it.)
 
 ### 2.3 Values
 
@@ -76,9 +82,27 @@ A value is one of:
 | Array | `[1, 2, 3]` |
 | Synthesized | `@synthesize("a complimentary color")` |
 
+**String escapes** are exactly JSON's:
+
+| Escape | Meaning |
+|---|---|
+| `\"` | quotation mark |
+| `\\` | backslash |
+| `\/` | solidus |
+| `\b` `\f` `\n` `\r` `\t` | backspace, form feed, line feed, carriage return, tab |
+| `\uXXXX` | the UTF-16 code unit `XXXX` (four hex digits, either case) |
+
+A character outside the Basic Multilingual Plane is written as a UTF-16 surrogate
+pair of two `\u` escapes: `\ud83d\ude00` is 😀. A parser must reject, with
+a positional message, any other escape (such as `\q`), a `\u` without four hex
+digits, and a lone surrogate (a high surrogate not followed by a low one, or a
+low surrogate on its own). It must never keep the escape's characters as literal
+text.
+
 ### 2.4 Sections
 
-A bare `[name]` on its own line opens a **section**: all following key/value
+A bare `[name]` on its own line opens a **section** (`name` is defined in §5:
+letters, digits, `_`, `-` and `.`, so `[1, 2]` is an error, not a section): all following key/value
 pairs until the next section belong to a nested object under `name`. Sections
 are sugar for nesting — `[a]` + `x: 1` ⇔ `a: { x: 1 }`.
 
@@ -171,11 +195,16 @@ surface it as *unresolved*, never as a literal string (see §6).
 ```ebnf
 document     = { annotation | section | pair | comment } ;
 section      = "[" ws name ws "]" ;
+name         = name_char { name_char } ;
+name_char    = letter | digit | "_" | "-" | "." ;   (* letter/digit: Unicode alphabetic/numeric *)
 pair         = key ws ":" ws node ;
 key          = semantic_key | quoted_key | bare_key ;
 semantic_key = "~" ws quoted_string ;
 quoted_key   = quoted_string ;
-bare_key     = { ? any char except ':' and newline ? } ;
+bare_key     = bare_start { ? any char except ':' and newline ? } ;
+bare_start   = ? any char except ':', newline, '{', '}', '[', ']', '@', '~', '"' ? ;
+quoted_string= '"' { ? any char except '"' and '\' ? | escape } '"' ;
+escape       = "\" ( '"' | "\" | "/" | "b" | "f" | "n" | "r" | "t" | "u" hex hex hex hex ) ;
 
 node         = value { ws ( "~" ws number | annotation ) } ;   (* order is free; at most one confidence *)
 value        = string | number | boolean | null | object | array | synthesize ;
@@ -183,7 +212,8 @@ object       = "{" ws [ pair { ws "," ws pair } [ ws "," ] ws ] "}" ;
 array        = "[" ws [ node { ws "," ws node } [ ws "," ] ws ] "]" ;
 synthesize   = "@synthesize" ws "(" ws quoted_string ws ")" ;
 
-annotation   = "@" name [ ws "(" args ")" ] [ ws "{" ws props ws "}" ] ;
+annotation   = "@" ident [ ws "(" args ")" ] [ ws "{" ws props ws "}" ] ;
+ident        = { letter | digit | "_" } ;
 props        = prop { ws "," ws prop } [ ws "," ] ;
 prop         = name ws ":" ws string ;
 ```
@@ -252,6 +282,12 @@ its projection plus the CAISON printer (syntax — comments, section sugar, key 
 A conforming parser must reject, with a positional message:
 
 - an unclosed object, array, annotation, section, or string;
+- a top-level braced object (`{ … }` in place of `key: value` pairs);
+- input left over at the top level that is not a pair, section or annotation
+  (such as a stray `}` or `]`);
+- a section name that is empty or contains a character outside `name` (§5);
+- a string escape outside §2.3, a `\u` escape without four hex digits, or a lone
+  surrogate;
 - a duplicate key;
 - a confidence outside `[0.0, 1.0]`;
 - more than one confidence on a single node;

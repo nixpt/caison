@@ -45,32 +45,101 @@ impl<'a> CaisonParser<'a> {
         }
     }
 
+    /// Parse a double-quoted string. Escapes are exactly JSON's (SPEC §2.3):
+    /// `\" \\ \/ \b \f \n \r \t` and `\uXXXX`, where a UTF-16 surrogate pair
+    /// spelled as two `\u` escapes decodes to one character.
+    ///
+    /// Any other escape, bad hex, or a lone surrogate is a positional error.
+    /// It used to be silently rewritten (`\u00e9` became `u00e9`, issue #11).
     fn parse_quoted_string(&mut self) -> Result<String, String> {
         self.pos += 1; // skip '"'
         let mut s = String::new();
-        let mut escaped = false;
         while self.pos < self.input.len() {
             let c = self.input[self.pos..].chars().next().unwrap();
-            self.pos += c.len_utf8();
-            if escaped {
-                s.push(match c {
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    '"' => '"',
-                    '\\' => '\\',
-                    _ => c,
-                });
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                return Ok(s);
-            } else {
-                s.push(c);
+            if c == '\\' {
+                s.push(self.parse_escape()?);
+                continue;
             }
+            self.pos += c.len_utf8();
+            if c == '"' {
+                return Ok(s);
+            }
+            s.push(c);
         }
         Err(self.error("Unclosed string"))
+    }
+
+    /// Parse one escape starting at the `\` under `self.pos`. On error the
+    /// position is left at that `\`, so the message points at the escape.
+    fn parse_escape(&mut self) -> Result<char, String> {
+        let start = self.pos;
+        let Some(c) = self.input[start + 1..].chars().next() else {
+            self.pos = start + 1;
+            return Err(self.error("Unclosed string"));
+        };
+        let simple = match c {
+            '"' => Some('"'),
+            '\\' => Some('\\'),
+            '/' => Some('/'),
+            'b' => Some('\u{8}'),
+            'f' => Some('\u{c}'),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            'u' => None,
+            other => {
+                return Err(self.error(&format!(
+                    "Invalid escape '\\{other}' in string \
+                     (allowed: \\\" \\\\ \\/ \\b \\f \\n \\r \\t \\uXXXX)"
+                )));
+            }
+        };
+        if let Some(ch) = simple {
+            self.pos = start + 2;
+            return Ok(ch);
+        }
+
+        let hi = self.hex4(start)?;
+        if (0xDC00..=0xDFFF).contains(&hi) {
+            return Err(self.error(&format!("Lone surrogate \\u{hi:04x} in string")));
+        }
+        if !(0xD800..=0xDBFF).contains(&hi) {
+            self.pos = start + 6;
+            return Ok(char::from_u32(hi).expect("non-surrogate BMP code point"));
+        }
+        // A high surrogate must be followed directly by a `\u` low surrogate.
+        let lo_at = start + 6;
+        let lo = if self.input[lo_at..].starts_with("\\u") {
+            self.hex4(lo_at).ok()
+        } else {
+            None
+        };
+        match lo {
+            Some(lo) if (0xDC00..=0xDFFF).contains(&lo) => {
+                self.pos = lo_at + 6;
+                let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                Ok(char::from_u32(cp).expect("valid surrogate pair"))
+            }
+            _ => {
+                self.pos = start;
+                Err(self.error(&format!("Lone surrogate \\u{hi:04x} in string")))
+            }
+        }
+    }
+
+    /// Read the four hex digits of the `\u` escape whose `\` is at `at`.
+    /// On error `self.pos` is set to `at`.
+    fn hex4(&mut self, at: usize) -> Result<u32, String> {
+        let digits = self.input.get(at + 2..at + 6);
+        match digits {
+            Some(d) if d.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Ok(u32::from_str_radix(d, 16).expect("checked hex"))
+            }
+            _ => {
+                self.pos = at;
+                Err(self.error("Invalid \\u escape: expected 4 hex digits"))
+            }
+        }
     }
 
     pub fn parse(&mut self) -> Result<CaisonDocument, String> {
@@ -108,14 +177,19 @@ impl<'a> CaisonParser<'a> {
 
             // 2. Sections
             if rest.starts_with('[') {
-                self.pos += 1;
-                let end = self.input[self.pos..]
-                    .find(']')
-                    .ok_or_else(|| self.error("Unclosed section"))?;
-                let section_name = self.input[self.pos..self.pos + end].trim().to_string();
-                self.pos += end + 1;
-                current_section = Some(section_name);
+                current_section = Some(self.parse_section_header()?);
                 continue;
+            }
+
+            // A braced `{ … }` document is not CAISON (issue #8): without this
+            // it parsed as one bare key `{"a"` and the closing `}` was dropped.
+            // Whether a top-level JSON object should be accepted is an open
+            // spec decision; until it is made, reject it clearly.
+            if rest.starts_with('{') {
+                return Err(self.error(
+                    "Top-level braced object: a CAISON document is `key: value` pairs, \
+                     not `{ ... }` (write `a: 1`, not `{\"a\": 1}`)",
+                ));
             }
 
             // 3. Key-Value pairs
@@ -145,7 +219,13 @@ impl<'a> CaisonParser<'a> {
                     root_obj.insert(k_str, node);
                 }
             } else {
-                break;
+                // `parse_kv_pair` declines only at `}` or `]` here (`[`, `{`
+                // and `@` are handled above). Stopping would silently drop the
+                // rest of the input, so leftover input is an error.
+                let c = self.input[self.pos..].chars().next().unwrap_or(' ');
+                return Err(self.error(&format!(
+                    "Unexpected '{c}' at top level: expected `key: value` (a key must be followed by a colon)"
+                )));
             }
         }
 
@@ -157,6 +237,36 @@ impl<'a> CaisonParser<'a> {
                 annotations: pending_annotations,
             },
         })
+    }
+
+    /// Parse `[name]` at `self.pos`. A section name is letters, digits, `_`,
+    /// `-` and `.` (SPEC §5 `name`), with optional whitespace inside the
+    /// brackets. `[1, 2]` used to become a section that was silently dropped
+    /// (issue #8); it is now an error at the offending character.
+    fn parse_section_header(&mut self) -> Result<String, String> {
+        let open = self.pos;
+        self.pos += 1; // skip '['
+        let end = self.input[self.pos..]
+            .find(']')
+            .ok_or_else(|| self.error("Unclosed section"))?;
+        let close = self.pos + end;
+        let raw = &self.input[self.pos..close];
+        let lead = raw.len() - raw.trim_start().len();
+        let name = raw.trim();
+        if name.is_empty() {
+            self.pos = open;
+            return Err(self.error("Empty section name"));
+        }
+        if let Some((i, c)) = name.char_indices().find(|&(_, c)| !is_name_char(c)) {
+            self.pos += lead + i;
+            return Err(self.error(&format!(
+                "Invalid character '{c}' in section name \
+                 (allowed: letters, digits, '_', '-', '.')"
+            )));
+        }
+        let name = name.to_string();
+        self.pos = close + 1;
+        Ok(name)
     }
 
     fn parse_annotation(&mut self) -> Result<CaisonAnnotation, String> {
@@ -232,7 +342,10 @@ impl<'a> CaisonParser<'a> {
         if self.pos >= self.input.len() {
             return Ok(None);
         }
+        // None of these can begin a key; each caller turns that into an error
+        // naming what it expected. (`{` was read as the start of a bare key.)
         if self.input[self.pos..].starts_with('[')
+            || self.input[self.pos..].starts_with('{')
             || self.input[self.pos..].starts_with('@')
             || self.input[self.pos..].starts_with('}')
             || self.input[self.pos..].starts_with(']')
@@ -517,6 +630,12 @@ impl<'a> CaisonParser<'a> {
     }
 }
 
+/// A character of a SPEC §5 `name`: a letter or digit (Unicode alphabetic or
+/// numeric, as `char::is_alphanumeric`), `_`, `-` or `.`.
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,6 +690,126 @@ mod tests {
         } else {
             panic!();
         }
+    }
+
+    fn parse_str(src: &str) -> Result<String, String> {
+        let doc = CaisonParser::new(src).parse()?;
+        let CaisonValue::Object(map) = doc.root.value else {
+            panic!("Expected Object root");
+        };
+        match &map.get("s").expect("key s").value {
+            CaisonValue::String(s) => Ok(s.clone()),
+            other => panic!("expected string, got {other:?}"),
+        }
+    }
+
+    // Issue #11: the JSON escape set, with UTF-16 surrogate pairs.
+    #[test]
+    fn json_escapes_decode() {
+        assert_eq!(
+            parse_str(r#"s: "caf\u00e9 \ud83d\ude00""#).unwrap(),
+            "café 😀"
+        );
+        assert_eq!(
+            parse_str(r#"s: "\"\\\/\b\f\n\r\t""#).unwrap(),
+            "\"\\/\u{8}\u{c}\n\r\t"
+        );
+        assert_eq!(parse_str(r#"s: "\u00C9\u00e9""#).unwrap(), "Éé");
+    }
+
+    #[test]
+    fn json_escapes_in_annotation_property() {
+        let doc = CaisonParser::new(r#"k: 1 @note { by: "Ren\u00e9" }"#)
+            .parse()
+            .unwrap();
+        let CaisonValue::Object(map) = doc.root.value else {
+            panic!();
+        };
+        let ann = &map["k"].annotations[0];
+        assert_eq!(ann.properties["by"], "René");
+    }
+
+    #[test]
+    fn bad_escapes_are_positional_errors() {
+        for (src, needle, col) in [
+            (r#"s: "a\qb""#, "Invalid escape '\\q'", 6),
+            (
+                r#"s: "caf\u00zz""#,
+                "Invalid \\u escape: expected 4 hex digits",
+                8,
+            ),
+            (
+                r#"s: "\u12""#,
+                "Invalid \\u escape: expected 4 hex digits",
+                5,
+            ),
+            (r#"s: "\ud83d""#, "Lone surrogate \\ud83d", 5),
+            (r#"s: "\ud83dx""#, "Lone surrogate \\ud83d", 5),
+            (r#"s: "\ud83d\u0041""#, "Lone surrogate \\ud83d", 5),
+            (r#"s: "\ude00x""#, "Lone surrogate \\ude00", 5),
+        ] {
+            let err = parse_str(src).expect_err(src);
+            assert!(err.contains(needle), "{src}: {err:?} lacks {needle:?}");
+            let at = format!("at line 1, col {col}");
+            assert!(err.ends_with(&at), "{src}: {err:?} not {at}");
+        }
+    }
+
+    // Issue #8, case 1: a braced top-level object is not a document.
+    #[test]
+    fn top_level_braced_object_is_rejected() {
+        let err = CaisonParser::new(r#"{"a": 1}"#).parse().unwrap_err();
+        assert!(err.contains("braced"), "{err}");
+        assert!(err.contains("`key: value`"), "{err}");
+        assert!(err.ends_with("at line 1, col 1"), "{err}");
+    }
+
+    // Issue #8 + altair's comment: leftover input at top level is an error,
+    // never a silent truncation.
+    #[test]
+    fn top_level_leftover_is_rejected() {
+        for (src, needle) in [
+            ("a: 1\n}\n", "Unexpected '}'"),
+            ("}\n", "Unexpected '}'"),
+            ("a: 1\n]\nb: 2\n", "Unexpected ']'"),
+            ("]\n", "Unexpected ']'"),
+        ] {
+            let err = CaisonParser::new(src).parse().expect_err(src);
+            assert!(err.contains(needle), "{src:?}: {err}");
+            assert!(err.contains("at line"), "{src:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn open_brace_at_nested_key_is_rejected() {
+        let err = CaisonParser::new("a: { {b: 1} }").parse().unwrap_err();
+        assert!(err.contains("Expected key or '}'"), "{err}");
+    }
+
+    // Issue #8, case 2: `[1, 2]` is not a section.
+    #[test]
+    fn section_name_charset() {
+        let err = CaisonParser::new("[1, 2]").parse().unwrap_err();
+        assert!(
+            err.contains("Invalid character ',' in section name"),
+            "{err}"
+        );
+        assert!(err.ends_with("at line 1, col 3"), "{err}");
+        let err = CaisonParser::new("[]\nx: 1").parse().unwrap_err();
+        assert!(err.contains("Empty section name"), "{err}");
+        let err = CaisonParser::new("[a b]\nx: 1").parse().unwrap_err();
+        assert!(
+            err.contains("Invalid character ' ' in section name"),
+            "{err}"
+        );
+
+        let doc = CaisonParser::new("[ server-1.eu_west ]\nport: 1")
+            .parse()
+            .unwrap();
+        let CaisonValue::Object(map) = doc.root.value else {
+            panic!();
+        };
+        assert!(map.contains_key("server-1.eu_west"));
     }
 
     #[test]
